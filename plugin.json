@@ -2,7 +2,16 @@
   "id": "builtin.machine-files",
   "name": "机器文件系统",
   "version": "3.2.0",
-  "category": "builtin",
+  "api": "1.1",
+  "publisher": "Vantaloom",
+  "official": true,
+  "category": "workspace",
+  "summary": "浏览和读取各台机器上的文件",
+  "description": "浏览和读取本机与已连接机器上的文件，新建文件夹、重命名、收藏常用位置，或用系统默认程序打开。文件标签和文件选择器都用它。",
+  "permissions": [
+    "filesystem",
+    "process"
+  ],
   "locked": false,
   "defaultEnabled": true,
   "routes": [
