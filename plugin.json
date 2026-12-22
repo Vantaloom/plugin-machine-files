@@ -1,11 +1,10 @@
 {
   "id": "builtin.machine-files",
   "name": "机器文件系统",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "category": "builtin",
   "locked": false,
   "defaultEnabled": true,
-  "transport": "loopback-http",
   "routes": [
     "/vantaloom.plugins.machine_files.v1.MachineFilesService/"
   ],
