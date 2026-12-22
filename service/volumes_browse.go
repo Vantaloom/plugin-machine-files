@@ -20,7 +20,6 @@ import (
 	commonv1 "vantaloom.dev/proto/gen/vantaloom/common/v1"
 	mfv1 "vantaloom.dev/proto/gen/vantaloom/plugins/machine_files/v1"
 	"vantaloom.dev/proto/gen/vantaloom/plugins/machine_files/v1/machine_filesv1connect"
-	"vantaloom.dev/sdk/go/config"
 	"vantaloom.dev/sdk/go/node"
 )
 
@@ -61,6 +60,16 @@ func classifyFileTypeLabel(name string) string {
 	return strings.ToUpper(ext) + " 文件"
 }
 
+// cleanPath normalizes a path the user typed or a client sent. A bare drive such as `C:` means its root: left alone,
+// Windows resolves it to the directory this process happens to be in on that drive.
+func cleanPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if vol := filepath.VolumeName(p); len(vol) == 2 && vol == p {
+		return vol + `\`
+	}
+	return filepath.Clean(p)
+}
+
 // ReadDirFunc allows injecting slow/hung/failing mock mounts during Chaos Monkey tests.
 type ReadDirFunc func(dirPath string) ([]*mfv1.FsEntry, bool, error)
 
@@ -74,10 +83,7 @@ type Handler struct {
 	readDirSem  chan struct{}
 	homeDirFn   func() (string, error)
 
-	favStore    *config.Store[persistedFavoritesState]
-	favStoreErr error
-	memFavMu    sync.RWMutex
-	memFavs     []persistedFavoritePlace
+	favorites *favoritesStore
 
 	dedupMu     sync.Mutex
 	dedupCreate *boundedDedupMap[*mfv1.FsEntry]
@@ -91,6 +97,7 @@ func NewHandler() *Handler {
 		readDirFn:   fastReadDirectoryNative,
 		readDirSem:  make(chan struct{}, DefaultMaxReadDirWorkers),
 		homeDirFn:   os.UserHomeDir,
+		favorites:   &favoritesStore{},
 		dedupCreate: newBoundedDedupMap[*mfv1.FsEntry](MaxMachineDedupEntries),
 		dedupRename: newBoundedDedupMap[*mfv1.RenameEntryResponse](MaxMachineDedupEntries),
 	}
@@ -99,13 +106,7 @@ func NewHandler() *Handler {
 func NewHandlerWithDataDir(dataDir string) *Handler {
 	h := NewHandler()
 	if strings.TrimSpace(dataDir) != "" {
-		favPath := filepath.Join(dataDir, "config", "machine-favorites.json")
-		st, err := config.LoadStore(favPath, persistedFavoritesState{})
-		if err != nil {
-			h.favStoreErr = fmt.Errorf("load machine-favorites store %s: %w", favPath, err)
-		} else {
-			h.favStore = st
-		}
+		h.favorites = loadFavorites(filepath.Join(dataDir, "config", "machine-favorites.json"))
 	}
 	return h
 }
@@ -216,7 +217,7 @@ func (h *Handler) GetMachineMeta(_ context.Context, _ *connect.Request[mfv1.GetM
 		}
 	}
 
-	for _, fav := range h.getFavoritePlaces() {
+	for _, fav := range h.favorites.list() {
 		cleanP := strings.ToLower(filepath.Clean(fav.Path))
 		if seenPaths[cleanP] {
 			continue
@@ -324,9 +325,15 @@ func (h *Handler) ListDirectory(ctx context.Context, req *connect.Request[mfv1.L
 		nID := h.effectiveNodeID()
 		pageEntries := all[start:end]
 		for _, e := range pageEntries {
-			if e != nil && e.NodeId == "" {
+			if e == nil {
+				continue
+			}
+			if e.NodeId == "" {
 				e.NodeId = nID
 			}
+			// File names are not always valid Unicode, protobuf strings must be: one such name would fail the listing.
+			e.Name = strings.ToValidUTF8(e.Name, "\uFFFD")
+			e.Path = strings.ToValidUTF8(e.Path, "\uFFFD")
 		}
 
 		return connect.NewResponse(&mfv1.ListDirectoryResponse{

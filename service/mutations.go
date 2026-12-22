@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -76,17 +74,6 @@ func ValidateLeafName(name string) (string, error) {
 	return trimmed, nil
 }
 
-type persistedFavoritePlace struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
-	Path  string `json:"path"`
-	Icon  string `json:"icon,omitempty"`
-}
-
-type persistedFavoritesState struct {
-	Places []persistedFavoritePlace `json:"places"`
-}
-
 func (h *Handler) CreateDirectory(_ context.Context, req *connect.Request[mfv1.CreateDirectoryRequest]) (*connect.Response[mfv1.CreateDirectoryResponse], error) {
 	cmdID := ""
 	if req.Msg.Meta != nil {
@@ -105,13 +92,10 @@ func (h *Handler) CreateDirectory(_ context.Context, req *connect.Request[mfv1.C
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	dir := strings.TrimSpace(req.Msg.DirPath)
-	if dir == "" {
+	if strings.TrimSpace(req.Msg.DirPath) == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot mkdir at virtual drive root"))
 	}
-	if len(dir) == 2 && dir[1] == ':' {
-		dir += `\`
-	}
+	dir := cleanPath(req.Msg.DirPath)
 
 	// Match frontend contract: if `name` is taken, automatically try `name (2)`, `name (3)`, ...
 	var chosenName string
@@ -172,7 +156,7 @@ func (h *Handler) RenameEntry(_ context.Context, req *connect.Request[mfv1.Renam
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	oldPath := filepath.Clean(strings.TrimSpace(req.Msg.Path))
+	oldPath := cleanPath(req.Msg.Path)
 	st, err := os.Lstat(oldPath)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, err)
@@ -180,11 +164,10 @@ func (h *Handler) RenameEntry(_ context.Context, req *connect.Request[mfv1.Renam
 
 	parentDir := filepath.Dir(oldPath)
 	nextPath := filepath.Join(parentDir, cleanNew)
-	if !strings.EqualFold(oldPath, nextPath) {
-		if _, existErr := os.Lstat(nextPath); existErr == nil {
-			resp := &mfv1.RenameEntryResponse{Conflict: true}
-			return connect.NewResponse(resp), nil
-		}
+	// Changing only the case of a name finds the entry itself on a case-insensitive disk. On a case-sensitive one it can
+	// find another file, which os.Rename would silently replace.
+	if taken, existErr := os.Lstat(nextPath); existErr == nil && !os.SameFile(st, taken) {
+		return connect.NewResponse(&mfv1.RenameEntryResponse{Conflict: true}), nil
 	}
 
 	if err := os.Rename(oldPath, nextPath); err != nil {
@@ -219,85 +202,4 @@ func (h *Handler) RenameEntry(_ context.Context, req *connect.Request[mfv1.Renam
 		h.dedupMu.Unlock()
 	}
 	return connect.NewResponse(resp), nil
-}
-
-func (h *Handler) getFavoritePlaces() []persistedFavoritePlace {
-	if h.favStore != nil {
-		st, _ := h.favStore.Get()
-		return slices.Clone(st.Places)
-	}
-	h.memFavMu.RLock()
-	defer h.memFavMu.RUnlock()
-	return slices.Clone(h.memFavs)
-}
-
-func (h *Handler) mutateFavoritePlaces(fn func([]persistedFavoritePlace) []persistedFavoritePlace) error {
-	if h.favStoreErr != nil {
-		return h.favStoreErr
-	}
-	if h.favStore != nil {
-		_, _, err := h.favStore.Update(0, func(cur persistedFavoritesState) (persistedFavoritesState, error) {
-			return persistedFavoritesState{Places: fn(slices.Clone(cur.Places))}, nil
-		})
-		return err
-	}
-	h.memFavMu.Lock()
-	h.memFavs = fn(slices.Clone(h.memFavs))
-	h.memFavMu.Unlock()
-	return nil
-}
-
-func (h *Handler) UpsertFavoritePlace(ctx context.Context, req *connect.Request[mfv1.UpsertFavoritePlaceRequest]) (*connect.Response[mfv1.UpsertFavoritePlaceResponse], error) {
-	in := req.Msg.GetPlace()
-	if in == nil || strings.TrimSpace(in.GetPath()) == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("place.path is required"))
-	}
-	cleanPath := filepath.Clean(strings.TrimSpace(in.GetPath()))
-	id := strings.TrimSpace(in.GetId())
-	if id == "" {
-		id = "fav-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
-	label := strings.TrimSpace(in.GetLabel())
-	if label == "" {
-		label = filepath.Base(cleanPath)
-	}
-	icon := strings.TrimSpace(in.GetIcon())
-	if icon == "" {
-		icon = "folder"
-	}
-	entry := persistedFavoritePlace{ID: id, Label: label, Path: cleanPath, Icon: icon}
-	if err := h.mutateFavoritePlaces(func(cur []persistedFavoritePlace) []persistedFavoritePlace {
-		idx := slices.IndexFunc(cur, func(p persistedFavoritePlace) bool {
-			return p.ID == id || strings.EqualFold(p.Path, cleanPath)
-		})
-		if idx >= 0 {
-			cur[idx] = entry
-			return cur
-		}
-		return append(cur, entry)
-	}); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	metaRes, err := h.GetMachineMeta(ctx, connect.NewRequest(&mfv1.GetMachineMetaRequest{}))
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(&mfv1.UpsertFavoritePlaceResponse{Places: metaRes.Msg.GetPlaces()}), nil
-}
-
-func (h *Handler) DeleteFavoritePlace(ctx context.Context, req *connect.Request[mfv1.DeleteFavoritePlaceRequest]) (*connect.Response[mfv1.DeleteFavoritePlaceResponse], error) {
-	pid := strings.TrimSpace(req.Msg.GetPlaceId())
-	if pid == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("place_id is required"))
-	}
-	if err := h.mutateFavoritePlaces(func(cur []persistedFavoritePlace) []persistedFavoritePlace {
-		return slices.DeleteFunc(cur, func(p persistedFavoritePlace) bool { return p.ID == pid })
-	}); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	metaRes, err := h.GetMachineMeta(ctx, connect.NewRequest(&mfv1.GetMachineMetaRequest{}))
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(&mfv1.DeleteFavoritePlaceResponse{Places: metaRes.Msg.GetPlaces()}), nil
 }

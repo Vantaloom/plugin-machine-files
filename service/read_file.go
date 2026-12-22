@@ -12,9 +12,7 @@ import (
 
 	"connectrpc.com/connect"
 
-	commonv1 "vantaloom.dev/proto/gen/vantaloom/common/v1"
 	mfv1 "vantaloom.dev/proto/gen/vantaloom/plugins/machine_files/v1"
-	"vantaloom.dev/sdk/go/arena"
 	"vantaloom.dev/sdk/go/fsutil"
 )
 
@@ -44,13 +42,11 @@ func (h *Handler) ReadFile(_ context.Context, req *connect.Request[mfv1.ReadFile
 	if err != nil {
 		return nil, connect.NewError(connectCodeFromDirErr(err), err)
 	}
-	if mime, ok := fsutil.ImageMime(p); ok {
+	if mime, ok := imageMime(p); ok {
 		out := &mfv1.ReadFileResponse{
 			Exists: true, Kind: mfv1.MachineFileKind_MACHINE_FILE_KIND_IMAGE, ByteSize: size, Mime: mime,
-			DataUrl: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
-		}
-		if meta, ok := arena.SniffImageDimensions(data); ok {
-			out.ImageDimensions = &commonv1.ImageDimensions{Width: meta.Width, Height: meta.Height}
+			DataUrl:         "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+			ImageDimensions: imageDimensions(data),
 		}
 		if strings.EqualFold(filepath.Ext(p), ".svg") && !fsutil.LikelyBinary(data) {
 			out.Text = fsutil.NormalizeLF(string(data))

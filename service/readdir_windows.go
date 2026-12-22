@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unsafe"
@@ -135,6 +134,24 @@ func listLogicalDrives(timeout time.Duration) []*mfv1.FsEntry {
 	return out
 }
 
+// searchPattern is the FindFirstFileEx pattern for everything in dir. Past MAX_PATH the path needs the `\\?\` form,
+// which a network share spells `\\?\UNC\server\share`.
+func searchPattern(dir string) string {
+	pattern := dir
+	if !strings.HasSuffix(pattern, `\`) {
+		pattern += `\`
+	}
+	pattern += `*`
+	switch {
+	case len(pattern) < 240 || strings.HasPrefix(pattern, `\\?\`) || strings.HasPrefix(pattern, `\\.\`):
+		return pattern
+	case strings.HasPrefix(pattern, `\\`):
+		return `\\?\UNC\` + pattern[2:]
+	default:
+		return `\\?\` + pattern
+	}
+}
+
 // fastReadDirectoryNative uses Win32 `FindFirstFileEx` with `FindExInfoBasic` (skips 8.3 short-name lookup)
 // and `FIND_FIRST_EX_LARGE_FETCH` (kernel-buffered bulk prefetch) with ZERO extra `Stat` syscalls!
 func fastReadDirectoryNative(dirPath string) ([]*mfv1.FsEntry, bool, error) {
@@ -143,22 +160,8 @@ func fastReadDirectoryNative(dirPath string) ([]*mfv1.FsEntry, bool, error) {
 		return listLogicalDrives(250 * time.Millisecond), true, nil
 	}
 
-	// Normalize Windows drive root like "C:" -> "C:\"
-	cleanDir := filepath.Clean(trimmed)
-	if len(cleanDir) == 2 && cleanDir[1] == ':' {
-		cleanDir += `\`
-	}
-
-	pattern := cleanDir
-	if !strings.HasSuffix(pattern, `\`) {
-		pattern += `\`
-	}
-	pattern += `*`
-	if len(pattern) >= 240 && !strings.HasPrefix(pattern, `\\`) {
-		pattern = `\\?\` + pattern
-	}
-
-	patternPtr, err := windows.UTF16PtrFromString(pattern)
+	cleanDir := cleanPath(trimmed)
+	patternPtr, err := windows.UTF16PtrFromString(searchPattern(cleanDir))
 	if err != nil {
 		return nil, false, err
 	}
